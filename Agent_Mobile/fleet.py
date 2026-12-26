@@ -6,9 +6,11 @@ import time
 from pathlib import Path
 
 from .agent import Agent, stop
+from .assist import valid_picks
 from .device import Adb, FLAGS, focused_package
 from .common import DeviceChanged, Halt, Lost
 from .targets import endpoint
+from .usb import UsbSessions
 from .mumu import MuMu
 from .lease import Lease
 from .exchange import Access
@@ -135,12 +137,26 @@ class LD:
 
 
 class Fleet:
-    def __init__(self, agents, managed=None, *, require_key=False):
+    def __init__(
+        self, agents, managed=None, *, require_key=False, usb_attach=False, minutes=15
+    ):
         self.multi = require_key or len(agents) > 1
         self.agents = agents
         self.managed = managed or {}
+        self.usb = None
+        if usb_attach:
+            if (
+                set(agents) != {"default"}
+                or not isinstance(agents["default"].backend, Adb)
+                or agents["default"].backend.pin
+                or require_key
+            ):
+                raise Halt("--usb-attach requires the unpinned default mode.")
+            self.usb = UsbSessions(agents["default"].backend, minutes)
 
     def close(self):
+        if self.usb:
+            self.usb.close()
         for a in self.agents.values():
             a.close()
 
@@ -153,6 +169,8 @@ class Fleet:
             key = ident
         if not key and not self.multi:
             key = next(iter(self.agents))
+        if self.usb and key and key.startswith("usb_"):
+            return key, view
         return (key, view) if key in self.agents else (None, None)
 
     def _call(self, method, device, kwargs):
@@ -163,9 +181,11 @@ class Fleet:
                 "find",
                 devices=list(self.agents),
             )
-        agent = self.agents[key]
         if "view" in kwargs:
             kwargs["view"] = view
+        if self.usb and key.startswith("usb_"):
+            return self.usb.call(key, method, kwargs)
+        agent = self.agents[key]
         with agent.e.lock:
             if method == "run" and time.monotonic() >= agent.backend.expires:
                 agent.e.shutdown()
@@ -215,14 +235,19 @@ class Fleet:
             return result
 
     def run(self, device=None, **kwargs):
+        if kwargs.get("look") is not None and not kwargs.get("view"):
+            return stop("BAD_ARGUMENTS", "find")
+        if not valid_picks(kwargs.get("pick")):
+            return stop("BAD_ARGUMENTS", "find")
         return self._call("run", device, kwargs)
 
     def inspect(self, device=None, **kwargs):
         if kwargs.get("mode") == "overview":
-            if device or kwargs.get("view"):
+            if device or kwargs.get("view") or kwargs.get("pick") is not None:
                 return stop("BAD_ARGUMENTS", "status")
             items = []
-            for key, agent in self.agents.items():
+            agents = {**self.agents, **self.usb.snapshot()} if self.usb else self.agents
+            for key, agent in agents.items():
                 if not agent.e.lock.acquire(blocking=False):
                     items.append({"device": key, "busy": True})
                     continue
@@ -234,7 +259,9 @@ class Fleet:
                         row["app"] = agent.e.link.package
                         if agent._valid(agent.e.frame):
                             row["view"] = (
-                                key + ":" if self.multi else ""
+                                key + ":"
+                                if self.multi or key not in self.agents
+                                else ""
                             ) + agent.e.frame
                         else:
                             row["next"] = "refresh"
@@ -245,6 +272,8 @@ class Fleet:
         return self._call("inspect", device, kwargs)
 
     def _list(self, kind, device):
+        if device and self.usb and device.startswith("usb_") and kind == "device":
+            return self.usb.call(device, "find", {"kind": kind})
         if device and device not in self.agents:
             return stop("SELECT_DEVICE", "find", devices=list(self.agents))
         first = next(iter(self.agents.values())).backend
@@ -269,14 +298,17 @@ class Fleet:
             }
             return {
                 "items": [
-                    dict(
-                        serial=r.serial,
-                        connection=r.connection,
-                        state=r.state,
-                        model=r.model,
-                        ready=r.ready,
-                        device=names.get(r.serial),
-                    )
+                    {
+                        **dict(
+                            serial=r.serial,
+                            connection=r.connection,
+                            state=r.state,
+                            model=r.model,
+                            ready=r.ready,
+                            device=names.get(r.serial),
+                        ),
+                        **(self.usb.offer(r) if self.usb else {}),
+                    }
                     for r in records.values()
                 ]
             }
@@ -315,7 +347,11 @@ class Fleet:
         key, _ = self._route(device, None)
         if key is None:
             return stop("SELECT_DEVICE", "find", devices=list(self.agents))
-        agent = self.agents[key]
+        agent = self.agents.get(key)
+        if not agent and self.usb:
+            agent = self.usb.snapshot().get(key)
+        if not agent:
+            return stop("UNKNOWN_USB_SELECTION", "discover")
         d = agent.backend
         if not isinstance(d, Adb):
             return {"device": key, "mode": "demo", "bridge": "in_process"}
@@ -459,6 +495,15 @@ def _bindings(backend, args):
 
 
 def configured(backend, args, aliases):
+    usb_attach = getattr(args, "usb_attach", False)
+    if usb_attach and (
+        args.target
+        or args.demo
+        or args.emulator
+        or args.phone
+        or getattr(args, "auto", False)
+    ):
+        raise Halt("--usb-attach cannot extend pinned devices.")
     devices = _bindings(backend, args)
     allowed = set(args.allow_app)
     if not set(args.clipboard_app + args.exchange_app + args.dom_app) <= allowed:
@@ -526,4 +571,10 @@ def configured(backend, args, aliases):
             name: pkg for name, pkg in aliases.items() if not scope or pkg in scope
         }
         agents[key] = Agent(d, local_aliases, scope.intersection(args.dom_app), access)
-    return Fleet(agents, managers, require_key=getattr(args, "auto", False))
+    return Fleet(
+        agents,
+        managers,
+        require_key=getattr(args, "auto", False),
+        usb_attach=usb_attach,
+        minutes=getattr(args, "minutes", 15),
+    )

@@ -129,7 +129,7 @@ for op, desc, example in (
     ("point", "Tap at device pixels. 坐标点击", {"xy": [300, 280], "when": "笔记列表"}),
     (
         "swipe",
-        "Swipe in device pixels. 定向滑动",
+        "Swipe by finger direction or xy device pixels. 定向滑动",
         {"xy": [500, 1450, 500, 640], "when": "笔记列表"},
     ),
     (
@@ -168,6 +168,17 @@ STEP_HINTS = {
     "stable_ms": "Require unchanged UI observations for this duration after the condition holds. Must be shorter than timeout_ms.",
     "replace": "Explicitly overwrite a nonempty field.",
     "notify_edit": "Optional WebView workaround: stage a space and send a guarded Delete. Requires until or gone.",
+    "image_xy": "Pixel in the last returned screenshot, including cropped or resized images. First step only.",
+    "focused": "Select the unique focused editor under an exact when guard.",
+    "native": "Vertical scroll by accessibility action on a unique container. Requires when; no gesture fallback.",
+    "container_ref": "First guarded step only. Vertical RecyclerView and ListView use native scrolling unless native=false or gesture_steps is set. Re-read the ref after each scroll.",
+    "verify": "change needs a changed tree or window. visual compares a specific region before and after.",
+    "verify_region": "LTRB device pixels where the effect should persist. Required with visual.",
+    "ready_region": "Wait for distributed visible detail in this device-pixel LTRB body region. Exclude toolbars. A flat canvas stops the plan without replay.",
+    "touch": "A single physical centre tap on the resolved control. Requires when. Never auto-replay.",
+    "until_result": "Wait for exact non-editor text, ignoring search box echoes.",
+    "gesture_steps": "Touch samples (16-100). Fewer can increase fling distance.",
+    "marker": "Index from inspect marker, requires when. Rechecks the marker.",
     "xy": "Native device coordinates. Point takes x,y; swipe takes x,y,x2,y2. Use when or fresh screenshot.",
     "max_scrolls": "Stop early at until or when the viewport stops changing.",
     "direction": "Content direction, down reveals lower content.",
@@ -199,13 +210,29 @@ def _schema(name):
             if k in fields
         }
         model["properties"] = props
-        model["required"] = {"fill": ["value"], "point": ["xy"], "swipe": ["xy"]}.get(
-            name, []
-        )
+        model["required"] = {"fill": ["value"]}.get(name, [])
         if name in ("clear", "fill", "tap", "long_press", "read"):
             model["oneOf"] = [{"required": [k]} for k in ("ref", "resource", "text")]
+        if name in ("fill", "clear"):
+            model["oneOf"].append(
+                {
+                    "required": ["focused", "when"],
+                    "properties": {"focused": {"const": True}},
+                }
+            )
+        if name == "point":
+            model["oneOf"] = [
+                {"required": ["image_xy"]},
+                {"required": ["xy"]},
+                {"required": ["marker", "when"]},
+            ]
+        if name == "swipe":
+            model["oneOf"] = [{"required": ["direction"]}, {"required": ["xy"]}]
         if name in ("assert", "wait"):
-            model["anyOf"] = [{"required": [k]} for k in ("until", "until_any", "gone")]
+            model["anyOf"] = [
+                {"required": [k]}
+                for k in ("until", "until_result", "until_any", "gone")
+            ]
             if name == "wait":
                 model["anyOf"].append(
                     {

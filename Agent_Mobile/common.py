@@ -12,3 +12,7 @@ class DeviceChanged(Lost):
 
 class Refused(Halt):
     """The device rejected the command before dispatching any input."""
+
+
+class CaptureChanged(Halt):
+    """A read-only capture lost its page. Never expose the discarded pixels."""

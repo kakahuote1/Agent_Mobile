@@ -13,7 +13,8 @@ import shutil
 import subprocess
 import threading
 import time
-from .common import DeviceChanged, Halt, Lost, Refused
+from . import metrics as timing, pixels
+from .common import CaptureChanged, DeviceChanged, Halt, Lost, Refused
 from .lease import Lease
 from .targets import PROFILE_CMD, DeviceProfile, emulator, endpoint, parse_listing
 
@@ -323,6 +324,13 @@ class Bridge:
             if hello.get("ready") is not True:
                 raise Lost("Bridge did not start.")
             self.inline = hello.get("inline") is True
+            # V3 writes a literal LF on the same stream used for frames.
+            # Older bridges have no reliable framing probe. Keep them on PNG.
+            ending = hello.get("_ending")
+            self.escape_lf = ending in (b"\r\n", b"\r\r\n")
+            self.fast_pixels = hello.get("region") == 3 and (
+                ending == b"\n" or self.escape_lf
+            )
         except BaseException:
             self.close()
             raise
@@ -399,7 +407,23 @@ class Bridge:
                 if not line or len(line) >= 2_000_000:
                     break
                 if line.startswith(b"AM1 "):
-                    self.lines.put_nowait(json.loads(line[4:]))
+                    packet = json.loads(line[4:])
+                    if isinstance(packet, dict) and packet.get("ready") is True:
+                        packet["_ending"] = line[len(line.rstrip(b"\r\n")) :]
+                    if isinstance(packet, dict) and "frameBytes" in packet:
+                        count = packet["frameBytes"]
+                        if (
+                            type(count) is not int
+                            or not 0 <= count <= pixels.MAX_PACKET
+                        ):
+                            break
+                        if count:
+                            body, size = pixels.read_frame(
+                                self.proc.stdout, count, packet.get("escaped")
+                            )
+                            packet["_pixels"], packet["_wire_bytes"] = body, size
+                            del body
+                    self.lines.put_nowait(packet)
         except (OSError, ValueError, queue.Full):
             pass
         finally:
@@ -447,11 +471,17 @@ class Bridge:
                 "guard_changed",
                 "context_changed",
                 "disabled_control",
+                "scroll_target_changed",
+                "invalid_gesture",
             ):
                 raise Refused(str(error))
-            if error in ("foreground_changed", "password_screen", "observation_lost"):
+            if error == "foreground_changed":
+                raise Lost("Foreground app changed. Session closed.")
+            if error == "password_screen":
+                raise Lost("Password control present. Session closed.")
+            if error == "observation_lost":
                 raise Lost(
-                    "Foreground changed or password field present. Session closed."
+                    "Post-input observation lost. Check state; do not replay input."
                 )
             raise Halt(str(error))
         if "packed" in packet or "unchanged" in packet:
@@ -485,6 +515,10 @@ class Bridge:
             or time.monotonic() >= self.adb.expires
         ):
             raise Lost("Device disconnected or session expired.")
+        trace = timing.current.get() is not None
+        if trace:
+            started = time.perf_counter()
+            payload = {**payload, "trace": True}
         try:
             self.commands.put_nowait(
                 json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode(
@@ -494,12 +528,113 @@ class Bridge:
             )
         except queue.Full as exc:
             raise Lost("Bridge unavailable.") from exc
-        return self._response(
+        reply = self._response(
             6 if "afterMs" not in payload else 12 + payload["afterMs"] / 1000
         )
+        if trace:
+            timing.add("bridge_calls", 1)
+            timing.add("bridge_ms", 1000 * (time.perf_counter() - started))
+            for key in (
+                "precheck_us",
+                "input_us",
+                "after_us",
+                "gesture_steps",
+                "encode_us",
+            ):
+                value = reply.pop(key, None)
+                if type(value) is int and value >= 0:
+                    timing.add(key, value)
+        return reply
+
+    def capture(self, page, region):
+        size = (page["width"], page["height"])
+        left, top, right, bottom = pixels.bounds(size, region)
+        if (
+            not getattr(self, "fast_pixels", False)
+            or "window" not in page
+            or (right - left) * (bottom - top) > 4_500_000
+        ):
+            return self.screenshot()
+        started = time.perf_counter()
+        reply = self.request(
+            dict(
+                op="capture",
+                escapeLF=self.escape_lf,
+                width=size[0],
+                height=size[1],
+                rotation=page["rotation"],
+                window=page["window"],
+                left=left,
+                top=top,
+                right=right,
+                bottom=bottom,
+            )
+        )
+        length = reply.get("frameBytes")
+        if type(length) is not int:
+            raise Lost("Missing region reply.")
+        if not length:
+            return self._fallback(page, started, "unsupported")
+        if reply.get("escaped") is not self.escape_lf:
+            raise Lost("Unexpected frame mode.")
+        try:
+            frame = pixels.decode(reply["_pixels"], size, (left, top, right, bottom))
+        except Lost:
+            # read_frame verified the boundary. A decode error affects this
+            # image only. Never catch errors from request() or replay an input.
+            return self._fallback(page, started, "corrupt", reply["_wire_bytes"])
+        timing.add("capture_ms", 1000 * (time.perf_counter() - started))
+        timing.add("capture_bytes", reply["_wire_bytes"])
+        if self.escape_lf:
+            timing.add("escaped_frames", 1)
+            timing.add("escape_bytes", reply["_wire_bytes"] - length)
+        timing.add("region_frames", 1)
+        timing.add("captures", 1)
+        return frame
+
+    def _capture_guard(self):
+        current = self.request({"op": "observe"})
+        if (
+            current.get("package") != self.package
+            or current.get("sensitive") is not False
+        ):
+            raise Lost("Capture target is no longer available.")
+        return current
+
+    def _fallback(self, page, started, reason, discarded=0):
+        self.fast_pixels = False
+        timing.add("fallback_" + reason, 1)
+        if discarded:
+            timing.add("fallback_bytes", discarded)
+            timing.add("capture_bytes", discarded)
+        # A fallback is a second read. Recheck before taking a new screenshot,
+        # even though Engine checks the page again before exposing any pixels.
+        current = self._capture_guard()
+        keys = ("window", "width", "height", "rotation", "nodes", "truncated")
+        if any(current.get(k) != page.get(k) for k in keys):
+            raise CaptureChanged("Screen changed before PNG fallback. Observe again.")
+        elapsed = 1000 * (time.perf_counter() - started)
+        timing.add("fallback_ms", elapsed)
+        timing.add("capture_ms", elapsed)
+        return self.screenshot()
 
     def screenshot(self):
-        data = self.command("exec-out", "screencap", "-p", timeout=6)
+        started = time.perf_counter()
+        self.check()
+        try:
+            data = self.adb.run(
+                "-t", self.tid, "exec-out", "screencap", "-p", timeout=6
+            )
+        except Lost as exc:
+            # exec-out is a separate process. Keep the session only if the
+            # original transport and its foreground bridge are both still live.
+            self.check()
+            self._capture_guard()
+            raise Halt("PNG capture failed. Inspect the current page again.") from exc
+        timing.add("capture_ms", 1000 * (time.perf_counter() - started))
+        timing.add("captures", 1)
+        timing.add("capture_bytes", len(data))
+        timing.add("png_frames", 1)
         if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) > 16_000_000:
             raise Halt("Invalid or oversized image.")
         return data

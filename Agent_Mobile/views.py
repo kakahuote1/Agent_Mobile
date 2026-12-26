@@ -22,6 +22,65 @@ def unique(nodes):
     return items[0]
 
 
+def label_matches(nodes, text, *, tap=False):
+    """One clickable icon and its own passive caption are one hit area."""
+    hits = [n for n in nodes if exact(n, text)]
+    if len(hits) < 2:
+        return [] if tap and hits and hits[0].get("edit") else hits
+    if tap:
+        # A focused search field can echo the exact result name. Never suppress
+        # other editors or a label explicitly describing the field itself.
+        echoes = [
+            n
+            for n in hits
+            if n.get("edit")
+            and n.get("focus")
+            and n.get("text") == text
+            and n.get("desc") != text
+        ]
+        others = [n for n in hits if not n.get("edit")]
+        if (
+            len(echoes) == len(others) == 1
+            and echoes[0].get("bounds")
+            and others[0].get("bounds")
+            and echoes[0]["bounds"][3] <= others[0]["bounds"][1]
+            and others[0].get("text") == text
+            and others[0].get("role") in ("View", "TextView")
+            and not any(
+                others[0].get(k) for k in ("click", "long", "scroll", "cut_text")
+            )
+        ):
+            return others
+    if len(hits) != 2:
+        return hits
+    parent, child = sorted(hits, key=lambda n: len(n.get("path", "")))
+    path, leaf = parent.get("path"), child.get("path", "")
+    if not (
+        path
+        and leaf.startswith(path + ".")
+        and parent.get("click")
+        and not parent.get("cut_text")
+        and not parent.get("cut_desc")
+        and parent.get("enabled", True)
+        and not parent.get("edit")
+        and not parent.get("scroll")
+    ):
+        return hits
+    for n in nodes:
+        p = n.get("path", "")
+        if p.startswith(path + ".") and (p == leaf or leaf.startswith(p + ".")):
+            if not n.get("enabled", True) or any(
+                n.get(k)
+                for k in ("click", "long", "edit", "scroll", "cut_text", "cut_desc")
+            ):
+                return hits
+    if not parent.get("bounds") or not child.get("bounds"):
+        return hits
+    x, y, r, b = parent["bounds"]
+    left, top, right, bottom = child["bounds"]
+    return [parent] if x <= left < right <= r and y <= top < bottom <= b else hits
+
+
 def row_nodes(page, anchor):
     # Restrict duplicate labels to the nearest card, never the entire screen.
     path = anchor.get("path")
@@ -31,7 +90,7 @@ def row_nodes(page, anchor):
     return [n for n in page["nodes"] if n.get("path", "").startswith(prefix)]
 
 
-def resolve(step, page, previous):
+def resolve(step, page, previous, *, after_fill=False):
     nodes = page["nodes"]
     if page.get("truncated") and not step.ref:
         raise Halt("Partial hierarchy. Use a visible ref, not a global label.")
@@ -39,7 +98,9 @@ def resolve(step, page, previous):
     if step.within:
         anchor = unique(n for n in nodes if exact(n, step.within))
         nodes = row_nodes(page, anchor)
-    if step.ref:
+    if step.focused:
+        node = unique(n for n in nodes if n.get("edit") and n.get("focus"))
+    elif step.ref:
         if step.ref > len(previous["nodes"]):
             raise Halt("Ref out of range.")
         old = previous["nodes"][step.ref - 1]["key"]
@@ -47,7 +108,11 @@ def resolve(step, page, previous):
     elif step.resource:
         node = unique(n for n in nodes if n.get("id") == step.resource)
     else:
-        node = unique(n for n in nodes if exact(n, step.text))
+        node = unique(
+            label_matches(nodes, step.text, tap=after_fill and step.when == step.text)
+            if step.op == "tap"
+            else (n for n in nodes if exact(n, step.text))
+        )
     return node, anchor
 
 
@@ -60,6 +125,13 @@ def alternatives(page, step):
 
 
 def ready(page, step):
+    if step.until_result and (
+        page.get("truncated")
+        or not any(
+            not n.get("edit") and exact(n, step.until_result) for n in page["nodes"]
+        )
+    ):
+        return False
     if step.until_any and not alternatives(page, step):
         return False
     if step.until and not any(contains(n, step.until) for n in page["nodes"]):
@@ -155,13 +227,17 @@ def geometry(page):
     return (page["width"], page["height"], page["rotation"])
 
 
-def scroll_xy(page, direction, container=None):
+def scroll_xy(page, direction, container=None, *, target=None):
     left = top = 0
     w, h = page["width"], page["height"]
-    if container:
+    if container or target is not None:
         if page.get("truncated"):
             raise Halt("Cannot select a scroll container on a partial page.")
-        node = unique(n for n in page["nodes"] if n.get("id") == container)
+        node = (
+            target
+            if target is not None
+            else unique(n for n in page["nodes"] if n.get("id") == container)
+        )
         if not node.get("scroll") or not node.get("enabled", True):
             raise Halt("Selected container is not scrollable.")
         x, y, x2, y2 = node["bounds"]
@@ -169,8 +245,10 @@ def scroll_xy(page, direction, container=None):
         w, h = min(w, x2) - left, min(h, y2) - top
         if min(w, h) < 24:
             raise Halt("Visible scroll container too small.")
+    # Reduce fling distance inside a nested panel.
+    start, end = (0.66, 0.38) if target is not None or container else (0.73, 0.32)
     a, b = (
-        ((w // 2, int(h * 0.73)), (w // 2, int(h * 0.32)))
+        ((w // 2, int(h * start)), (w // 2, int(h * end)))
         if direction in ("up", "down")
         else ((int(w * 0.8), h // 2), (int(w * 0.2), h // 2))
     )

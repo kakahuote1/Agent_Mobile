@@ -13,7 +13,7 @@ import org.json.*;
 
 /** One process per authorised session, reachable solely over the adb shell's stdin/stdout. */
 @SuppressWarnings("deprecation")
-public final class AgentMobileBridge extends UiAutomatorTestCase {
+public class AgentMobileBridge extends UiAutomatorTestCase {
     private String allowed;
     private int width, height, seen;
     private boolean truncated, sensitive, web;
@@ -174,8 +174,101 @@ public final class AgentMobileBridge extends UiAutomatorTestCase {
             .put("sensitive",sensitive).put("truncated",truncated);
     }
     private void point(int x, int y) { check(x>=0 && x<width && y>=0 && y<height, "off_screen"); }
+    // Keep the same shell identity and display policy as adb exec-out screencap.
+    // Pixel data stays in memory. Only the requested rectangle crosses the pipe.
+    InputStream openDisplay() throws IOException {
+        final Process child=new ProcessBuilder("/system/bin/screencap").start();
+        final Timer watchdog=new Timer(true);
+        watchdog.schedule(new TimerTask() {
+            @Override public void run() {child.destroy();}
+        },4000);
+        return new FilterInputStream(child.getInputStream()) {
+            @Override public void close() throws IOException {
+                watchdog.cancel();
+                try {super.close();} finally {
+                    child.destroy();
+                    child.getOutputStream().close();
+                    child.getErrorStream().close();
+                }
+            }
+        };
+    }
+
+    private static int le(DataInputStream in) throws IOException {
+        return Integer.reverseBytes(in.readInt());
+    }
+
+    private FrameBuffer readRegion(int left,int top,int right,int bottom) throws IOException {
+        if (width>16384 || height>16384 || (long)width*height>24000000
+            || (long)(right-left)*(bottom-top)>4500000) return null;
+        try (DataInputStream in=new DataInputStream(new BufferedInputStream(openDisplay(),65536))) {
+            int w=le(in), h=le(in), format=le(in), space=le(in);
+            if (w!=width || h!=height || format!=1 || (space!=0 && space!=1)) return null;
+            // Validate the complete row stride and final length before publishing.
+            byte[] row=new byte[4*w];
+            // Filter RGBA scanlines. The host wraps the compressed stream in
+            // the PNG envelope directly, with no second deflate pass.
+            int stride=(right-left)*4;
+            byte[] scan=new byte[1+stride];
+            byte[] previous=new byte[stride];
+            FrameBuffer bytes=new FrameBuffer();
+            java.util.zip.Deflater codec=new java.util.zip.Deflater((long)stride*(bottom-top)>3200000 ? 6 : 1);
+            try (java.util.zip.DeflaterOutputStream out=
+                     new java.util.zip.DeflaterOutputStream(bytes,codec,32768)) {
+                for (int y=0;y<h;y++) {
+                    in.readFully(row);
+                    if (y>=top && y<bottom) {
+                        int offset=left*4;
+                        // Estimate vertical vs horizontal prediction error on a
+                        // sparse sample. Favour Up for repeated UI backgrounds.
+                        int above=0,adjacent=0;
+                        for(int i=4;i<stride;i+=93) {
+                            int v=row[offset+i];
+                            if (v!=previous[i]) above++;
+                            if (v!=row[offset+i-4]) adjacent++;
+                        }
+                        if (y>top && above<=adjacent) {
+                            scan[0]=2;
+                            for (int i=0;i<stride;i++)
+                                scan[i+1]=(byte)(row[offset+i]-previous[i]);
+                        } else {
+                            scan[0]=1;
+                            System.arraycopy(row,offset,scan,1,4);
+                            for(int i=4;i<stride;i++)
+                                scan[i+1]=(byte)(row[offset+i]-row[offset+i-4]);
+                        }
+                        System.arraycopy(row,offset,previous,0,stride);
+                        out.write(scan);
+                    }
+                    if (bytes.size()>12000000) return null;
+                }
+                if (in.read()!=-1) return null;
+            } finally {codec.end();}
+            if (bytes.size()>12000000) return null;
+            return bytes;
+        }
+    }
+
+    private FrameBuffer capture(JSONObject q) throws Exception {
+        int l=q.getInt("left"),t=q.getInt("top"),r=q.getInt("right"),b=q.getInt("bottom");
+        check(!sensitive,"password_screen");
+        check(q.getInt("window")==currentWindow,"window_changed");
+        check(width==q.getInt("width") && height==q.getInt("height")
+            && q.getInt("rotation")==rotation(),"layout_changed");
+        check(l>=0 && t>=0 && r<=width && b<=height && r>l && b>t,"invalid_region");
+        guard();
+        FrameBuffer data;
+        try {data=readRegion(l,t,r,b);}
+        catch (IOException | SecurityException e) {data=null;}
+        guard();
+        check(q.getInt("rotation")==rotation(),"layout_changed");
+        return data;
+    }
+
     private JSONObject handle(JSONObject q) throws Exception {
         String op=q.getString("op");
+        boolean trace=q.optBoolean("trace",false);
+        long start=trace ? System.nanoTime() : 0L;
         int afterMs=q.optInt("afterMs",-1);
         check(afterMs>=-1 && afterMs<=1200,"invalid_delay");
         boolean conditional=q.has("requireRevision");
@@ -201,6 +294,7 @@ public final class AgentMobileBridge extends UiAutomatorTestCase {
         }
         JSONObject result=new JSONObject();
         guard();
+        long dispatch=trace ? System.nanoTime() : 0L;
         switch (op) {
             case "dom":
                 String metadata=null;
@@ -227,7 +321,7 @@ public final class AgentMobileBridge extends UiAutomatorTestCase {
                     AccessibilityNodeInfo.ACTION_LONG_CLICK),"long_press_rejected");
                 break;
             case "tap":
-                if (node.isClickable()) {
+                if (node.isClickable() && !q.optBoolean("touch",false)) {
                     check(node.performAction(AccessibilityNodeInfo.ACTION_CLICK),"tap_rejected");
                 } else {
                     Rect b=new Rect(); node.getBoundsInScreen(b);
@@ -267,10 +361,21 @@ public final class AgentMobileBridge extends UiAutomatorTestCase {
             case "swipe":
                 int a=q.getInt("x"),b=q.getInt("y"),c=q.getInt("x2"),d=q.getInt("y2");
                 point(a,b); point(c,d);
-                check(getUiDevice().swipe(a,b,c,d,55),"swipe_rejected"); break;
+                int samples=q.optInt("gestureSteps",55);
+                check(samples>=16 && samples<=100,"invalid_gesture");
+                check(getUiDevice().swipe(a,b,c,d,samples),"swipe_rejected");
+                if (trace) result.put("gesture_steps",samples);
+                break;
+            case "native_scroll":
+                check(node!=null && node.isScrollable() && q.has("forward"),"scroll_target_changed");
+                int action=q.getBoolean("forward") ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                        : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                check(node.performAction(action),"scroll_rejected");
+                break;
             case "back": check(getUiDevice().pressBack(),"back_rejected"); break;
             default: throw new IllegalStateException("unknown_action");
         }
+        long sentAt=trace ? System.nanoTime() : 0L;
         result.put("sent",true);
         if (afterMs>=0 && result.optBoolean("verified",true)) {
             // Do the same guarded observation here, after the requested delay.
@@ -282,8 +387,49 @@ public final class AgentMobileBridge extends UiAutomatorTestCase {
                 result.put("after",new JSONObject().put("error","observation_lost"));
             }
         }
+        if (trace) {
+            result.put("precheck_us",(dispatch-start)/1000L)
+                .put("input_us",(sentAt-dispatch)/1000L)
+                .put("after_us",(System.nanoTime()-sentAt)/1000L);
+        }
         return result;
     }
+    // Keep the deflater's backing buffer until send completes. Never duplicate
+    // a multi-megabyte frame just to hand it to the transport.
+    private static final class FrameBuffer extends ByteArrayOutputStream {
+        private static final byte[] END = {'A','M','3','.',10};
+        FrameBuffer() { super(32768); }
+
+        void send(OutputStream wire, boolean escape) throws IOException {
+            if (!escape) {
+                if (buf.length-count>=END.length) {
+                    System.arraycopy(END,0,buf,count,END.length);
+                    wire.write(buf,0,count+END.length);
+                } else {
+                    writeTo(wire);
+                    wire.write(END);
+                }
+                return;
+            }
+            // Quote LF and ESC only. Reserve trailer room in the last chunk.
+            byte[] chunk=new byte[Math.min(65536,2*count+END.length)];
+            int n=0;
+            for (int i=0;i<count;i++) {
+                byte value=buf[i];
+                if (n+2>chunk.length-END.length) {
+                    wire.write(chunk,0,n);
+                    n=0;
+                }
+                if (value==10 || value==27) {
+                    chunk[n++]=27;
+                    chunk[n++]=(byte)(value==10 ? 1 : 2);
+                } else chunk[n++]=value;
+            }
+            System.arraycopy(END,0,chunk,n,END.length);
+            wire.write(chunk,0,n+END.length);
+        }
+    }
+
     public void testSession() throws Exception {
         allowed=getParams().getString("target");
         check(allowed!=null && allowed.length()>0,"missing_package");
@@ -292,17 +438,30 @@ public final class AgentMobileBridge extends UiAutomatorTestCase {
                 .setActionAcknowledgmentTimeout(200).setScrollAcknowledgmentTimeout(250);
         BufferedReader input = new BufferedReader(new InputStreamReader(
                 new FileInputStream(FileDescriptor.in), StandardCharsets.UTF_8));
+        FileOutputStream wire=new FileOutputStream(FileDescriptor.out);
         PrintWriter reply = new PrintWriter(new OutputStreamWriter(
-                new FileOutputStream(FileDescriptor.out), StandardCharsets.UTF_8), true);
-        // Some test runners print a progress character without terminating its line.
-        reply.println("\nAM1 {\"ready\":true,\"inline\":true}");
+                wire, StandardCharsets.UTF_8), true);
+        // Write literal LF (never the JVM line separator) to probe the same
+        // output path as the pixels. The leading LF ends runner progress text.
+        wire.write("\nAM1 {\"ready\":true,\"inline\":true,\"region\":3}\n"
+            .getBytes(StandardCharsets.US_ASCII));
+        wire.flush();
         String line;
         while ((line=input.readLine())!=null && line.length()<128000) {
             JSONObject response;
+            FrameBuffer pixels=null;
+            boolean escape=false;
             try {
                 JSONObject q=new JSONObject(line);
                 if ("close".equals(q.optString("op"))) return;
-                response=handle(q);
+                if ("capture".equals(q.optString("op"))) {
+                    escape=q.optBoolean("escapeLF",false);
+                    long start=System.nanoTime();
+                    pixels=capture(q);
+                    response=new JSONObject().put("frameBytes",pixels==null?0:pixels.size())
+                        .put("escaped",escape)
+                        .put("encode_us",(System.nanoTime()-start)/1000L);
+                } else response=handle(q);
             } catch (IllegalStateException e) {
                 String reason=String.valueOf(e.getMessage());
                 response=new JSONObject().put("error",reason.matches("[a-z_]{2,48}")?reason:"ui_failed");
@@ -310,6 +469,10 @@ public final class AgentMobileBridge extends UiAutomatorTestCase {
                 response=new JSONObject().put("error","ui_failed");
             }
             reply.println("AM1 "+response.toString());
+            if (pixels!=null && response.has("frameBytes")) {
+                pixels.send(wire,escape);
+                wire.flush();
+            }
         }
     }
 }

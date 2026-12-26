@@ -50,6 +50,11 @@ def main():
         default=[],
         help="Accept app-provided, marked DOM metadata from this allowed debug app",
     )
+    parser.add_argument(
+        "--usb-attach",
+        action="store_true",
+        help="Allow selecting one USB transport and its exact foreground package from discover",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--auto",
@@ -106,6 +111,7 @@ def main():
     if args.profile == "classic":
         if any(
             [
+                args.usb_attach,
                 args.target,
                 args.auto,
                 args.target_minutes,

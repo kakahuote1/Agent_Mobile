@@ -5,6 +5,7 @@ import android.os.Bundle;
 // A two-control activity. Tapping Save changes window. Long-press simulates a password form.
 public class AccessibilityNodeInfo {
     public static final String ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE="value";
+    public static final int ACTION_SCROLL_FORWARD=4096, ACTION_SCROLL_BACKWARD=8192;
     public static final int ACTION_CLICK=16, ACTION_LONG_CLICK=32, ACTION_SET_TEXT=2097152;
     public static final AccessibilityNodeInfo ROOT=new AccessibilityNodeInfo();
     public static final AccessibilityNodeInfo EDITOR=new AccessibilityNodeInfo();
@@ -23,7 +24,7 @@ public class AccessibilityNodeInfo {
     public boolean isPassword() { return password && this==EDITOR; }
     public boolean isClickable() { return this==SAVE; }
     public boolean isLongClickable() { return this==SAVE; }
-    public boolean isScrollable() { return false; }
+    public boolean isScrollable() { return this==SAVE && Boolean.getBoolean("test.scroll"); }
     public boolean isEditable() { return this==EDITOR; }
     public Bundle getExtras() { return new Bundle(); }
     public boolean isFocused() { return this==EDITOR; }
@@ -43,6 +44,10 @@ public class AccessibilityNodeInfo {
         return true;
     }
     public boolean performAction(int action) {
+        if ((action==ACTION_SCROLL_FORWARD || action==ACTION_SCROLL_BACKWARD) && isScrollable()) {
+            text=action==ACTION_SCROLL_FORWARD ? "下一屏" : "上一屏";
+            return true;
+        }
         if (action==ACTION_CLICK) { text="已保存"; window++; }
         if (action==ACTION_LONG_CLICK) password=true;
         return this==SAVE;

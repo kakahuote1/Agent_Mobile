@@ -236,3 +236,35 @@ def candidates(page, step, limit=3):
         info["match"] = "exact" if score == 1 else "similar"
         result.append(info)
     return result, len(ranked) - len(result)
+
+
+def valid_picks(pick):
+    return pick is None or (
+        isinstance(pick, list)
+        and 1 <= len(pick) <= 8
+        and all(isinstance(s, str) and s.strip() and len(s) <= 96 for s in pick)
+        and len({s.casefold() for s in pick}) == len(pick)
+    )
+
+
+def picks(page, labels, controls=False):
+    """Share one immutable observation, retain absolute refs, cap reply size."""
+    terms = [s.casefold() for s in labels]
+    rows = [{"query": s, "total": 0, "nodes": []} for s in labels]
+    for index, n in enumerate(page["nodes"], 1):
+        if controls and not any(n.get(k) for k in ("click", "edit", "long", "scroll")):
+            continue
+        values = [
+            n[k].casefold()
+            for k in ("role", "id", "text", "desc")
+            if n.get(k) and not (n.get("edit") and k in ("text", "desc"))
+        ]
+        for term, group in zip(terms, rows):
+            if any(term in value for value in values):
+                group["total"] += 1
+                if len(group["nodes"]) < 3:
+                    item = safe_row(row(index, n, "full"))
+                    if n.get("edit"):
+                        item.pop("desc", None)
+                    group["nodes"].append(item)
+    return rows

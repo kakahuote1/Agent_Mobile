@@ -2,7 +2,7 @@
 
 一个让 Agent 操作 Android 的本地 MCP 服务。首次传应用名或包名，之后只传上次返回的 `view`。已知路径可以整批完成，遇到同名按钮会停下并返回候选。
 
-[0.7 功能和性能验证](docs/performance-0.7.md) · [混合设备接入](docs/devices.md) · [0.6 验收](docs/acceptance-0.6.md) · [给 Agent 的调用说明](docs/agent.md) · [雷电实测和局限](docs/performance-0.5.md) · [配置示例](examples/codex.toml) · [设计原稿](docs/agent-interface-design.md)
+[0.10 截图与点击验证](docs/performance-0.10.md) · [0.9 真机复测](docs/performance-0.9-device.md) · [0.9 连续操作与视觉定位验收](docs/performance-0.9.md) · [0.8 真机与界面回归](docs/performance-0.8.md) · [0.7 功能和性能验证](docs/performance-0.7.md) · [混合设备接入](docs/devices.md) · [0.6 验收](docs/acceptance-0.6.md) · [给 Agent 的调用说明](docs/agent.md) · [雷电实测和局限](docs/performance-0.5.md) · [配置示例](examples/codex.toml) · [设计原稿](docs/agent-interface-design.md)
 
 ## 先试一次
 
@@ -25,6 +25,16 @@ uv pip install --python .venv\Scripts\python.exe -e .
 | `Agent_Mobile_find` | `{"query":"输入文字"}` 查动作，`{"kind":"device"}` 查设备 |
 
 ## 接入
+
+0.11.0 支持用 `ready_region` 检查画布内容，合并站点校验和点击前截图，复用点击验证的末帧生成预览和 OCR。页面持续空白或滚动容器丢失时，工具停止后续动作并尝试刷新视图。见[真机验证和适用范围](docs/performance-0.11.md)。
+
+0.10.1 修复部分 ADB 通道改写换行字节导致截图失败的问题。连接时自动选择传输方式。可确认边界的损坏图片会触发 PNG 降级，已派发的动作不会重放。详见[兼容性和性能验证](docs/performance-0.10.1.md)。
+
+0.10.0 支持手机端裁剪并传输截图、同帧 OCR 和预览、地图标签重新定位、点击效果验证、等待非输入框结果和按引用选择滚动容器。[调用示例](docs/agent.md#截图和操作验证)
+
+0.9.0 在一次调用里支持连续操作、查询多个控件和查看最终画面。使用 `pick` 批量定位，`look` 返回最后一帧的截图、OCR 或地图圆圈预览。列表可选原生翻页。详见[批量操作示例](docs/agent.md#少一次往返)。
+
+0.8.0 支持[临时 USB 绑定](docs/devices.md)、截图坐标点按、动态截图恢复和 Windows OCR 进程复用。启用 `--usb-attach` 后，先用 `find(kind="discover")` 选择设备，再传返回的 `attach` 和已在前台的完整包名。不会自动接管手机。
 
 0.7.0 可用 `run({"app":"@foreground"})` 接手当前已打开的应用。`inspect` 新增会话总览、可操作控件筛选和变化查询。批量步骤可以等待多个结果、清空编辑框或只在指定容器内滚动。具体参数见[调用指南](docs/agent.md)。
 

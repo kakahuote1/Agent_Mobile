@@ -16,7 +16,7 @@ from Agent_Mobile.common import Halt
 STUB = r"""
 import sys,json
 print('Legacy runner output',flush=True)
-print('AM1 {"ready":true}',flush=True)
+print('AM1 {"ready":true,"region":2}',flush=True)
 for line in sys.stdin:
     msg=json.loads(line)
     if msg['op']=='close':
@@ -60,6 +60,14 @@ class Lines(unittest.TestCase):
         self.backend.run.assert_called_with(
             "-t", "13", "shell", "rm", "-f", self.link.remote, timeout=3
         )
+
+    def test_unprobed_legacy_bridge_uses_png(self):
+        self.link.screenshot = Mock(return_value=b"legacy")
+        page = dict(width=240, height=320, rotation=0, window=1)
+        self.assertFalse(self.link.fast_pixels)
+        self.assertEqual(self.link.capture(page, None), b"legacy")
+        self.link.screenshot.assert_called_once()
+        self.assertEqual(self.link.request({"op": "observe"}), {"op": "observe"})
 
     def test_no_cleanup_on_different_device(self):
         self.backend.run = Mock(return_value=b"emulator-5554 device transport_id:89\n")

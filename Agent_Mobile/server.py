@@ -15,13 +15,13 @@ from .common import Halt, Lost
 from .device import JAR
 from .engine import Engine
 from .steps import Step
-from .vision import window, ocr
+from .vision import window, read_labels as ocr, prepare
 
 
 def doctor(backend):
     return {
         "mode": backend.mode,
-        "version": "0.7.0",
+        "version": "0.11.0",
         "mcp": version("mcp"),
         "bridge_built": JAR.is_file(),
         "adb_found": bool(getattr(backend, "exe", None)),
@@ -89,6 +89,7 @@ class Operations:
         frame=None,
         detail="brief",
         preview=False,
+        recover_capture=False,
     ):
         spec = CATALOG.get(operation)
         if spec is None:
@@ -133,11 +134,21 @@ class Operations:
                 return e.observe(session, **params, detail=detail)[0]
             case "screenshot" | "ocr":
                 with e.lock:
-                    view, png = e.observe(session, screenshot=True, detail="none")
                     if operation == "ocr":
-                        view["ocr"] = ocr(png, view["size"], **params)
+                        e._require(session)
+                        prepare()
+                    view, png = e.observe(
+                        session,
+                        screenshot=True,
+                        capture_region=params.get("region"),
+                        recover_capture=recover_capture,
+                        detail="none",
+                    )
+                    if operation == "ocr":
+                        view["ocr"] = ocr(png, view["size"], e.raw, **params)
                         return view
                     image, meta = window(png, view["size"], **params)
+                    e.image_meta = meta
                     return {**view, "image": meta}, image
         raise Halt("Action unavailable.")
 
@@ -180,6 +191,9 @@ def create(backend):
             yield {}
         finally:
             api.engine.shutdown()
+            from .vision import shutdown
+
+            shutdown()
 
     mcp = FastMCP(
         "Agent_Mobile",
