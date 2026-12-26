@@ -1,0 +1,8 @@
+# Standalone example only. Set the interpreter and absolute project path for your host.
+# --demo never starts ADB. For a dedicated emulator replace "--demo" with
+# "--emulator", "emulator-5554", "--allow-app", "com.example.notes".
+[mcp_servers.Agent_Mobile]
+command = 'python'
+args = ['-B', 'D:\github\Agent_Mobile\run.py', '--demo']
+startup_timeout_sec = 30
+tool_timeout_sec = 120

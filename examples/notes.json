@@ -1,0 +1,7 @@
+[
+  {"op":"tap", "text":"新建笔记", "until":"编辑笔记"},
+  {"op":"fill", "resource":"demo.notes:id/body", "value":"你好，安卓", "until":"已输入5字"},
+  {"op":"tap", "text":"保存草稿", "when":"编辑笔记", "until":"打开草稿"},
+  {"op":"tap", "text":"打开草稿", "until":"编辑笔记"},
+  {"op":"read", "resource":"demo.notes:id/body", "limit":4096}
+]

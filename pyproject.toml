@@ -1,0 +1,19 @@
+[project]
+name = "Agent_Mobile"
+version = "0.5.0"
+description = "Device-scoped local Android automation over MCP stdio"
+requires-python = ">=3.11"
+dependencies = ["mcp>=1.14,<2","pydantic>=2.9,<3","pillow>=10.4,<13"]
+
+[project.scripts]
+Agent_Mobile = "Agent_Mobile.__main__:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["Agent_Mobile"]
+
+[tool.setuptools.package-data]
+Agent_Mobile = ["bridge.jar","ocr_windows.ps1"]
