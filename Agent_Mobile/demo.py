@@ -125,8 +125,8 @@ class DemoScreen:
                 self.focus = False
             elif key == "body":
                 self.focus = True
-        elif cmd["op"] == "fill":
-            self.value = cmd["value"]
+        elif cmd["op"] in {"fill", "clear"}:
+            self.value = "" if cmd["op"] == "clear" else cmd["value"]
             return {"sent": True, "verified": self.can_verify}
         elif cmd["op"] == "back":
             self.state = "home"

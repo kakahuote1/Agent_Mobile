@@ -14,7 +14,7 @@ from .assist import brief, candidates, safe_row, suggest
 from .common import Halt, Lost
 from .content import Collect, collect, dom, article
 from .exchange import Access, EXTENSIONS, dispatch
-from .device import APP
+from .device import APP, Adb
 from .server import Operations, doctor
 from .steps import Step, validate_plan, INPUT
 
@@ -219,6 +219,15 @@ class Agent:
                     return stop("STALE_VIEW", "refresh")
                 if not 0 <= start < 500 or not 1 <= limit <= 100 or len(query) > 180:
                     return stop("BAD_ARGUMENTS")
+                if mode == "changes":
+                    if start or query or full:
+                        return stop("BAD_ARGUMENTS", "query")
+                    before = self.e.raw
+                    self.e.observe(self.e.sid, detail="none")
+                    return {
+                        **self._snapshot(previous=before, changes=True, limit=limit),
+                        "cached": False,
+                    }
                 if mode == "article":
                     return article(self, ref)
                 if mode == "dom":
@@ -260,11 +269,17 @@ class Agent:
                     return {**meta, "image": out[0]["image"]}, out[1]
                 if mode == "refresh":
                     self.e.observe(self.e.sid, detail="none")
-                elif mode != "query":
+                elif mode not in ("query", "controls"):
                     return stop("BAD_ARGUMENTS", "find")
                 return {
-                    **self._snapshot(start=start, limit=limit, query=query, full=full),
-                    "cached": mode == "query",
+                    **self._snapshot(
+                        start=start,
+                        limit=limit,
+                        query=query,
+                        full=full,
+                        controls=mode == "controls",
+                    ),
+                    "cached": mode in ("query", "controls"),
                 }
             except (Lost, Halt, OSError, ValidationError) as exc:
                 return self._error(exc)
@@ -365,18 +380,32 @@ class Agent:
         if app is not None:
             if self.e.link:
                 return stop("SESSION_ACTIVE", "status")
+            attach = app == "@foreground"
             package = self.aliases.get(app, app)
-            if not APP.fullmatch(package) or len(package) > 180:
+            if not attach and (not APP.fullmatch(package) or len(package) > 180):
                 return stop(
                     "UNKNOWN_APP",
                     "find",
                     candidates=[n for n in self.aliases if app and app in n][:3],
                 )
-            devices = list(self.backend.devices())
+            devices = self.backend.devices()
             if len(devices) != 1:
-                return stop("SELECT_DEVICE", "find", devices=devices)
+                return stop("SELECT_DEVICE", "find", devices=list(devices))
+            serial, tid = next(iter(devices.items()))
+            if attach:
+                package = (
+                    self.backend.foreground(serial, expected_tid=tid)
+                    if isinstance(self.backend, Adb)
+                    else self.backend.foreground(serial)
+                )
             self.clip = None
-            self.e.connect(devices[0], package, launch=True, detail="none")
+            self.e.connect(
+                serial,
+                package,
+                launch=not attach,
+                detail="none",
+                expected_tid=tid if isinstance(self.backend, Adb) else None,
+            )
             first = next((s for s in plan if s.op in INPUT), None)
             if (first and not first.when) or (plan and plan[0].ref):
                 return {
@@ -401,6 +430,11 @@ class Agent:
         ]
         if "partial_swipes" in r:
             swipes.append({"step": r["stopped_at"], "count": r["partial_swipes"]})
+        matches = [
+            dict(step=x["step"], labels=x["labels"]) for x in events if x.get("labels")
+        ]
+        if matches:
+            data["matched"] = matches
         if swipes:
             data["swipes"] = swipes
         if any(x.get("skipped") for x in events):
@@ -441,7 +475,7 @@ class Agent:
                 **data,
             }
         if self._valid(self.e.frame):
-            choices = candidates(self.e.raw, step)
+            choices, remaining = candidates(self.e.raw, step)
             return {
                 **stop(
                     "AMBIGUOUS"
@@ -451,8 +485,8 @@ class Agent:
                 ),
                 **data,
                 "view": self.e.frame,
-                "candidates": choices[:3],
-                "remaining": max(0, len(choices) - 3),
+                "candidates": choices,
+                "remaining": remaining,
             }
         return {
             **stop(

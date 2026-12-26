@@ -1,5 +1,6 @@
 import argparse
 from .server import create
+from .common import Halt
 from .device import Adb, APP
 from .demo import Demo
 
@@ -8,7 +9,27 @@ def main():
     parser = argparse.ArgumentParser(description="Agent_Mobile local MCP over stdio")
     parser.add_argument("--profile", choices=["agent", "classic"], default="agent")
     parser.add_argument("--alias", action="append", default=[], metavar="NAME=PACKAGE")
-    parser.add_argument("--target", action="append", default=[], metavar="NAME=SERIAL")
+    parser.add_argument(
+        "--target",
+        action="append",
+        default=[],
+        metavar="NAME=ENDPOINT",
+        help="emulator-N, 127.0.0.1:PORT, usb:SERIAL, wifi:HOST:PORT, wifi:MDNS or adb:SERIAL",
+    )
+    parser.add_argument(
+        "--target-minutes", action="append", default=[], metavar="NAME=MINUTES"
+    )
+    parser.add_argument(
+        "--target-app",
+        action="append",
+        default=[],
+        metavar="NAME=PACKAGE",
+        help="Restrict a named target to a subset of --allow-app (repeatable)",
+    )
+    parser.add_argument("--mumu-manager", metavar="MUMUMANAGER_EXE")
+    parser.add_argument(
+        "--mumu-instance", action="append", default=[], metavar="NAME=INDEX:TITLE"
+    )
     parser.add_argument("--ldconsole", metavar="LDPLAYER_CONSOLE")
     parser.add_argument(
         "--ld-instance", action="append", default=[], metavar="NAME=INDEX:TITLE"
@@ -31,6 +52,11 @@ def main():
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
+        "--auto",
+        action="store_true",
+        help="Authorize a fixed snapshot of all ready ADB targets at startup, including phones",
+    )
+    mode.add_argument(
         "--demo", action="store_true", help="Use the in-process note app, never ADB"
     )
     mode.add_argument(
@@ -48,19 +74,28 @@ def main():
         help="Limit to this package (repeatable)",
     )
     parser.add_argument(
-        "--minutes", type=int, default=15, help="Phone access window, 1-60 minutes"
+        "--minutes",
+        type=int,
+        default=15,
+        help="USB, wireless and generic ADB access window, 1-1440 minutes",
     )
     args = parser.parse_args()
-    backend = (
-        Demo()
-        if args.demo
-        else Adb(args.phone, args.minutes, pin=args.emulator, packages=args.allow_app)
-    )
+    try:
+        backend = (
+            Demo()
+            if args.demo
+            else Adb(
+                args.phone, args.minutes, pin=args.emulator, packages=args.allow_app
+            )
+        )
+    except Halt as exc:
+        parser.error(str(exc))
     aliases = {}
     for item in args.alias:
         key, _, pkg = item.partition("=")
         if (
-            not key.strip()
+            key == "@foreground"
+            or not key.strip()
             or key in aliases
             or not APP.fullmatch(pkg)
             or (APP.fullmatch(key) and key != pkg)
@@ -72,6 +107,11 @@ def main():
         if any(
             [
                 args.target,
+                args.auto,
+                args.target_minutes,
+                args.target_app,
+                args.mumu_instance,
+                args.mumu_manager,
                 args.route,
                 args.clipboard_app,
                 args.exchange_dir,
@@ -90,7 +130,6 @@ def main():
         if not set(args.dom_app).issubset(args.allow_app):
             parser.error("Use --allow-app for every --dom-app")
         from .fleet import configured
-        from .common import Halt
 
         try:
             mcp = create_agent(configured(backend, args, aliases))

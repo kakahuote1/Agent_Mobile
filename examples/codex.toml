@@ -5,4 +5,5 @@
 command = 'python'
 args = ['-B', 'D:\github\Agent_Mobile\run.py', '--demo']
 startup_timeout_sec = 30
+# For managed MuMu cold boots set tool_timeout_sec to 245.
 tool_timeout_sec = 120

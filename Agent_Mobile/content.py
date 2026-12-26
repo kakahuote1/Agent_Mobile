@@ -25,6 +25,23 @@ class Collect(Strict):
 
 def actions():
     return {
+        "foreground 当前应用 接管前台": dict(
+            op="foreground", tool="run", example={"app": "@foreground"}
+        ),
+        "controls 可操作控件 交互控件": dict(
+            op="controls", tool="inspect", example={"mode": "controls"}
+        ),
+        "changes 查看变化 页面差异": dict(
+            op="changes", tool="inspect", example={"mode": "changes"}
+        ),
+        "overview 会话总览 多设备状态": dict(
+            op="overview", tool="inspect", example={"mode": "overview"}
+        ),
+        "until_any 等待多个结果 任一出现": dict(
+            op="wait",
+            tool="run",
+            example={"op": "wait", "until_any": ["已完成", "失败"]},
+        ),
         "handoff 切换应用 跨应用 交接": dict(
             op="handoff", tool="run", example={"op": "handoff", "to": "笔记"}
         ),

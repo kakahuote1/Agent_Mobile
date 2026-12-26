@@ -13,8 +13,9 @@ import shutil
 import subprocess
 import threading
 import time
-from .common import Halt, Lost, Refused
+from .common import DeviceChanged, Halt, Lost, Refused
 from .lease import Lease
+from .targets import PROFILE_CMD, DeviceProfile, emulator, endpoint, parse_listing
 
 JAR = Path(__file__).with_name("bridge.jar")
 APP = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
@@ -43,57 +44,47 @@ def focused_package(dump):
     return match[1].decode("ascii") if match else None
 
 
-def emulator(serial):
-    match = re.fullmatch(r"(?:emulator-|127\.0\.0\.1:)([1-9][0-9]{0,4})", serial)
-    return bool(match and int(match[1]) <= 65535)
-
-
 def inventory(output, phone=None):
-    result = {}
-    duplicates = set()
-    for line in output.splitlines():
-        parts = line.split()
-        if len(parts) < 3 or parts[1] != "device":
-            continue
-        serial = parts[0]
-        if phone is None:
-            if not emulator(serial):
-                continue
-        elif serial != phone:
-            continue
-        tid = [
-            p[13:] for p in parts[2:] if re.fullmatch(r"transport_id:[1-9][0-9]*", p)
-        ]
-        if len(tid) != 1:
-            continue
-        if serial in result:
-            duplicates.add(serial)
-        result[serial] = tid[0]
-    return {k: v for k, v in result.items() if k not in duplicates}
+    return {
+        serial: record.tid
+        for serial, record in parse_listing(output).items()
+        if record.ready and (serial == phone if phone is not None else emulator(serial))
+    }
 
 
 class Adb:
-    def __init__(self, phone=None, minutes=15, adb=None, pin=None, packages=()):
-        if pin is not None and (phone or not emulator(pin)):
-            raise Halt("Pin one emulator endpoint in emulator mode.")
-        self.pin = pin
+    def __init__(
+        self,
+        phone=None,
+        minutes=15,
+        adb=None,
+        pin=None,
+        packages=(),
+        *,
+        binding=None,
+        expected_tid=None,
+    ):
+        if sum(v is not None for v in (phone, pin, binding)) > 1:
+            raise Halt("Choose one device binding.")
+        if phone is not None:
+            binding = endpoint("usb:" + phone)
+        if pin is not None:
+            if not emulator(pin):
+                raise Halt("Pin one emulator endpoint in emulator mode.")
+            binding = endpoint(pin)
+        self.pin = binding.serial if binding else None
+        self.kind = binding.kind if binding else "default"
+        self._binding_lock = threading.Lock()
+        self.expected_tid = expected_tid
         self.packages = frozenset(packages)
         if any(not APP.fullmatch(p) for p in self.packages):
             raise Halt("Invalid app allowlist.")
-        if phone is not None and (
-            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,126}", phone)
-            or emulator(phone)
-            or phone.startswith("emulator-")
-        ):
-            raise Halt(
-                "Use the exact physical USB serial. Wireless phone endpoints are not supported."
-            )
-        if not 1 <= minutes <= 60:
-            raise Halt("Phone time limit must be 1 to 60 minutes.")
-        self.phone = phone
-        self.mode = "phone" if phone else "emulator"
+        if not 1 <= minutes <= 1440:
+            raise Halt("Access window must be 1 to 1440 minutes.")
+        self.phone = self.pin if self.kind not in ("default", "emulator") else None
+        self.mode = "phone" if self.phone else "emulator"
         self.exe = adb or find_adb()
-        self.expires = time.monotonic() + minutes * 60 if phone else float("inf")
+        self.expires = time.monotonic() + minutes * 60 if self.phone else float("inf")
 
     def run(self, *args, timeout=5, input_data=None):
         if not self.exe:
@@ -128,25 +119,61 @@ class Adb:
             )
             raise Lost(f"ADB {phase} {reason}. No automatic retry.") from exc
 
+    def listing(self):
+        return parse_listing(self.run("devices", "-l").decode("utf-8", "replace"))
+
+    def accepts(self, serial):
+        if self.pin is not None:
+            return serial == self.pin
+        return serial.startswith("emulator-") and emulator(serial)
+
+    def availability(self, record):
+        if time.monotonic() >= self.expires:
+            return "expired"
+        if record is None:
+            return "absent"
+        if record.state != "device":
+            return record.state
+        if not record.ready:
+            return "missing_transport"
+        with self._binding_lock:
+            if self.expected_tid is not None and self.expected_tid != record.tid:
+                return "changed"
+            if self.phone and self.phone == record.serial:
+                self.expected_tid = record.tid
+        return "ready"
+
     def devices(self):
         if time.monotonic() >= self.expires:
-            raise Halt("Physical phone window expired.")
-        items = inventory(
-            self.run("devices", "-l").decode("utf-8", "replace"), self.phone
-        )
-        return (
-            items
-            if self.pin is None
-            else {s: t for s, t in items.items() if s == self.pin}
-        )
+            raise Halt("Device access window expired.")
+        items = {
+            s: r.tid
+            for s, r in self.listing().items()
+            if self.accepts(s) and self.availability(r) == "ready"
+        }
+        return items
 
     def target(self, serial):
-        if not (serial == self.phone if self.phone else emulator(serial)):
+        if not self.accepts(serial):
             raise Halt("Device is outside the selected mode.")
         tid = self.devices().get(serial)
         if not tid:
-            raise Halt("Requested device offline, ambiguous or not authorised.")
+            raise Halt(
+                "Requested device offline, changed, ambiguous or not authorised."
+            )
         return tid
+
+    def profile(self, serial, tid):
+        if (
+            not self.accepts(serial)
+            or time.monotonic() >= self.expires
+            or (self.expected_tid and self.expected_tid != tid)
+        ):
+            raise Halt("Device is outside the selected window.")
+        data = self.run("-t", tid, "shell", PROFILE_CMD, timeout=8)
+        if self.devices().get(serial) != tid:
+            raise DeviceChanged("Transport changed during profile read.")
+        return DeviceProfile.parse(data.decode("utf-8", "replace"))
 
     def apps(self, serial, query, limit=20):
         tid = self.target(serial)
@@ -166,8 +193,10 @@ class Adb:
             and (not self.packages or x in self.packages)
         )[:limit]
 
-    def foreground(self, serial):
+    def foreground(self, serial, expected_tid=None):
         tid = self.target(serial)
+        if expected_tid is not None and tid != expected_tid:
+            raise DeviceChanged("Transport changed before foreground check.")
         dump = self.run("-t", tid, "shell", "dumpsys", "window")
         name = focused_package(dump)
         if (
@@ -189,7 +218,7 @@ class Adb:
             raise Halt("Invalid or disallowed package.")
         tid = self.target(serial)
         if expected_tid is not None and tid != expected_tid:
-            raise Lost("Transport changed during handoff.")
+            raise DeviceChanged("Transport changed before session start.")
         if not JAR.is_file():
             raise Halt("Compile the Android bridge first.")
         return Bridge(self, serial, tid, package, launch)
@@ -243,7 +272,15 @@ class Bridge:
         self.closed = False
         self.commands = queue.Queue(maxsize=2)
         self.lease = Lease(serial)
+        self.boot_lease = None
         try:
+            profile = adb.profile(serial, tid)
+            if profile.info["bridge"] == "unsupported":
+                raise Halt(
+                    "This device needs Android API 23+ and the uiautomator command."
+                )
+            if profile.boot:
+                self.boot_lease = Lease("boot-" + profile.boot)
             if launch:
                 self._launch()
             self.pushed = True
@@ -260,7 +297,11 @@ class Bridge:
                 "uiautomator",
                 "runtest",
                 self.remote,
-                "/system/framework/android.test.base.jar",
+                *(
+                    []
+                    if profile.base is False
+                    else ["/system/framework/android.test.base.jar"]
+                ),
                 "-c",
                 "AgentMobileBridge",
                 "-e",
@@ -471,6 +512,8 @@ class Bridge:
         try:
             return self._cleanup()
         finally:
+            if getattr(self, "boot_lease", None):
+                self.boot_lease.close()
             self.lease.close()
 
     def _cleanup(self):

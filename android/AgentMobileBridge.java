@@ -235,14 +235,16 @@ public final class AgentMobileBridge extends UiAutomatorTestCase {
                     check(getUiDevice().click(b.centerX(),b.centerY()),"tap_rejected");
                 }
                 break;
+            case "clear":
             case "fill":
                 check(node.isEditable() && !node.isPassword() && node.isFocused(),"need_focused_editor");
+                boolean clear="clear".equals(op);
                 String old=str(node.getText());
-                check(old.trim().isEmpty() || "\u200b".equals(old) || q.optBoolean("replace"),"occupied");
-                String value=q.getString("value");
-                check(value.length()>0 && value.length()<=8192,"text_length");
+                check(clear || old.trim().isEmpty() || "\u200b".equals(old) || q.optBoolean("replace"),"occupied");
+                String value=clear ? "" : q.getString("value");
+                check(clear || value.length()>0 && value.length()<=8192,"text_length");
                 Bundle args=new Bundle();
-                boolean notify=q.optBoolean("notify");
+                boolean notify=!clear && q.optBoolean("notify");
                 String staged=notify ? value+" " : value;
                 args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,staged);
                 check(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,args),"fill_rejected");

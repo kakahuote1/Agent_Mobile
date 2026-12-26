@@ -234,3 +234,37 @@ class BridgeProtocol(unittest.TestCase):
         result = self.flow(dict(op="long_press", text="保存"))
         self.assertIn("Password", result["reason"])
         self.assertIsNone(self.engine.link)
+
+    def test_guarded_fill_read_and_verified_clear(self):
+        for op, extra in [
+            ("fill", {"value": "中文🙂"}),
+            ("read", {}),
+            ("clear", {}),
+            ("read", {}),
+        ]:
+            with patch.object(self.link, "request", wraps=self.link.request) as request:
+                r = self.engine.run(
+                    self.engine.sid,
+                    self.engine.frame,
+                    [Step(op=op, resource=BODY, **extra)],
+                    assist=True,
+                )
+                self.assertTrue(r["ok"], r)
+                calls = [c.args[0]["op"] for c in request.call_args_list]
+                self.assertEqual(calls, [op] if op != "clear" else ["observe", "clear"])
+                if op == "read":
+                    self.assertEqual(r["completed"][0]["read"]["text"], self.expected)
+                else:
+                    self.expected = extra.get("value", "")
+
+    def test_read_revision_change_fails_old_ref(self):
+        cmd = self.engine._command(
+            Step(op="fill", resource=BODY, value="changed"), self.engine.raw
+        )
+        self.assertTrue(self.link.request(cmd)["verified"])
+        r = self.engine.run(
+            self.engine.sid, self.engine.frame, [Step(op="read", ref=1)], assist=True
+        )
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["last_input"], "no")
+        self.assertEqual(r["metrics"]["inputs_confirmed"], 0)

@@ -51,7 +51,17 @@ def resolve(step, page, previous):
     return node, anchor
 
 
+def alternatives(page, step):
+    return [
+        label
+        for label in step.until_any or ()
+        if any(exact(n, label) for n in page["nodes"])
+    ]
+
+
 def ready(page, step):
+    if step.until_any and not alternatives(page, step):
+        return False
     if step.until and not any(contains(n, step.until) for n in page["nodes"]):
         return False
     if step.gone and (
@@ -145,11 +155,25 @@ def geometry(page):
     return (page["width"], page["height"], page["rotation"])
 
 
-def scroll_xy(page, direction):
+def scroll_xy(page, direction, container=None):
+    left = top = 0
     w, h = page["width"], page["height"]
+    if container:
+        if page.get("truncated"):
+            raise Halt("Cannot select a scroll container on a partial page.")
+        node = unique(n for n in page["nodes"] if n.get("id") == container)
+        if not node.get("scroll") or not node.get("enabled", True):
+            raise Halt("Selected container is not scrollable.")
+        x, y, x2, y2 = node["bounds"]
+        left, top = max(0, x), max(0, y)
+        w, h = min(w, x2) - left, min(h, y2) - top
+        if min(w, h) < 24:
+            raise Halt("Visible scroll container too small.")
     a, b = (
         ((w // 2, int(h * 0.73)), (w // 2, int(h * 0.32)))
         if direction in ("up", "down")
         else ((int(w * 0.8), h // 2), (int(w * 0.2), h // 2))
     )
+    a = (a[0] + left, a[1] + top)
+    b = (b[0] + left, b[1] + top)
     return [*a, *b] if direction in ("down", "right") else [*b, *a]

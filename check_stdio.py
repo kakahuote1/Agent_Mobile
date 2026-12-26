@@ -42,7 +42,13 @@ def client(*options, verbose=False, profile="classic"):
         child.stdin.flush()
         if "id" not in payload:
             return
-        response = lines.get(timeout=110 if profile == "agent" else 45)
+        response = lines.get(
+            timeout=245
+            if "--mumu-manager" in options
+            else 110
+            if profile == "agent"
+            else 45
+        )
         assert response, "server exited"
         pkt = json.loads(response)
         assert pkt.get("id") == index and "error" not in pkt, pkt

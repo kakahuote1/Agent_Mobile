@@ -9,7 +9,17 @@ import time
 
 from .common import Halt, Lost, Refused
 from .steps import Step, TARGETED, INPUT, validate_plan
-from .views import exact, unique, resolve, ready, present, geometry, scroll_xy, row
+from .views import (
+    alternatives,
+    exact,
+    unique,
+    resolve,
+    ready,
+    present,
+    geometry,
+    scroll_xy,
+    row,
+)
 
 
 def locked(method):
@@ -186,9 +196,17 @@ class Engine:
             if not node.get("enabled", True) and step.op != "read":
                 raise Halt("Disabled control.")
             cmd["key"] = node["key"]
-            if step.op == "fill":
+            if step.op in {"fill", "clear"}:
                 if not node.get("edit") or not node.get("focus"):
                     raise Halt("Focus the intended editable field first.")
+                if step.op == "clear":
+                    if (
+                        not node.get("text", "")
+                        and not node.get("length")
+                        and not node.get("cut_text")
+                    ):
+                        cmd["already_empty"] = True
+                    return cmd
                 if node.get("text", "").strip(" \r\n\t\u200b") and not step.replace:
                     raise Halt("Refusing to overwrite a nonempty field.")
                 cmd.update(
@@ -197,7 +215,7 @@ class Engine:
             elif step.op == "read":
                 cmd.update(offset=step.offset, limit=step.limit)
         if step.op == "scroll":
-            coords = scroll_xy(page, step.direction)
+            coords = scroll_xy(page, step.direction, step.container)
             cmd["op"] = "swipe"
         else:
             coords = step.xy
@@ -256,10 +274,10 @@ class Engine:
             raise Halt("Window changed during scrolling. Observe again.")
         return settled
 
-    def _conditional_tap(self, step):
+    def _conditional_action(self, step):
         """Only prepare an exact target. The live bridge verifies the whole page first."""
         if (
-            step.op != "tap"
+            step.op not in {"tap", "fill", "long_press", "read"}
             or step.if_visible
             or self.raw.get("truncated")
             or type(self.raw.get("revision")) is not int
@@ -273,6 +291,29 @@ class Engine:
             }
         except Halt:
             return None
+
+    @staticmethod
+    def _validate_precheck(cmd, reply):
+        if (
+            "requireRevision" not in cmd
+            or reply.get("sent") is not False
+            or not isinstance(reply["precheck"], dict)
+        ):
+            raise Lost("Unconfirmed page check.")
+
+    def _precheck(self, reply, step, session, deadline):
+        # Re-resolve only after the bridge explicitly confirmed that it sent nothing.
+        page = self._read(reply["precheck"])
+        if (
+            step.ref
+            or geometry(page) != geometry(self.raw)
+            or page.get("window") != self.raw.get("window")
+        ):
+            raise Halt("Stale reference. Observe again.")
+        self._require(session)
+        if time.monotonic() >= deadline:
+            raise Halt("Batch deadline reached.")
+        return page
 
     @locked
     def run(
@@ -308,7 +349,7 @@ class Engine:
 
         try:
             prepared = (
-                self._conditional_tap(steps[0]) if assist and not preview else None
+                self._conditional_action(steps[0]) if assist and not preview else None
             )
             page = self.raw if prepared else self._read()
             if geometry(page) != geometry(self.raw):
@@ -361,8 +402,15 @@ class Engine:
                         "screen": self._publish(page, detail=detail),
                         "metrics": metrics(),
                     }
-                if step.op == "read":
+                if step.op == "clear" and cmd.get("already_empty"):
+                    event["skipped"] = True
+                elif step.op == "read":
                     reply = self.link.request(cmd)
+                    if "precheck" in reply:
+                        self._validate_precheck(cmd, reply)
+                        page = self._precheck(reply, step, session, deadline)
+                        reply = self.link.request(self._command(step, page))
+
                     if not isinstance(reply.get("text"), str):
                         raise Lost("Malformed readback.")
                     event["read"] = {
@@ -370,7 +418,11 @@ class Engine:
                     }
                 elif step.op in INPUT:
                     for iteration in range(step.max_scrolls):
-                        if step.op == "scroll" and step.until and ready(page, step):
+                        if (
+                            step.op == "scroll"
+                            and (step.until or step.until_any)
+                            and ready(page, step)
+                        ):
                             break
                         if iteration:
                             if time.monotonic() >= deadline:
@@ -386,25 +438,9 @@ class Engine:
                         try:
                             reply = self.link.request(cmd)
                             if "precheck" in reply:
-                                if (
-                                    "requireRevision" not in cmd
-                                    or reply.get("sent") is not False
-                                    or not isinstance(reply["precheck"], dict)
-                                ):
-                                    raise Lost("Unconfirmed page check.")
-                                # This response was observation-only. Resolve from that
-                                # observation exactly once. Never replay sent/unknown input.
+                                self._validate_precheck(cmd, reply)
                                 sent = prior
-                                page = self._read(reply["precheck"])
-                                if (
-                                    step.ref
-                                    or geometry(page) != geometry(self.raw)
-                                    or page.get("window") != self.raw.get("window")
-                                ):
-                                    raise Halt("Stale reference. Observe again.")
-                                self._require(session)
-                                if time.monotonic() >= deadline:
-                                    raise Halt("Batch deadline reached.")
+                                page = self._precheck(reply, step, session, deadline)
                                 cmd = self._command(step, page)
                                 cmd["afterMs"] = self.delay(step, page)
                                 sent = "unknown"
@@ -418,7 +454,10 @@ class Engine:
                         sent_count += 1
                         if step.op == "scroll":
                             current_swipes += 1
-                        if step.op == "fill" and reply.get("verified") is not True:
+                        if (
+                            step.op in {"fill", "clear"}
+                            and reply.get("verified") is not True
+                        ):
                             raise Halt(
                                 "Text sent but readback mismatch. Inspect before proceeding."
                             )
@@ -440,6 +479,8 @@ class Engine:
                     if step.op == "scroll" and sent == "no":
                         event["swipes"] = 0
                 page = self._wait(step, deadline, page)
+                if step.until_any:
+                    event["labels"] = alternatives(page, step)
                 events.append({**event, "sent": sent})
             return {
                 "ok": True,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 from dataclasses import dataclass
+from functools import lru_cache
+from copy import deepcopy
 from typing import Literal
 from pydantic import Field
 from .steps import Strict, Step, fields_for
@@ -123,6 +125,7 @@ for op, desc, example in (
         "Read longer text from one control. 分段读取全文",
         {"ref": 2, "offset": 0, "limit": 700},
     ),
+    ("clear", "Clear the focused editable field and verify. 清空输入框", {"ref": 2}),
     ("point", "Tap at device pixels. 坐标点击", {"xy": [300, 280], "when": "笔记列表"}),
     (
         "swipe",
@@ -158,6 +161,7 @@ STEP_HINTS = {
     "within": "Exact label in the same immediate container; no global fallback.",
     "when": "Require a unique visible label before acting.",
     "if_visible": "Skip this step only if the exact label is absent.",
+    "until_any": "Wait for any exact label, report all matches. Mutually exclusive with until.",
     "until": "Wait for a visible substring after the action.",
     "gone": "Wait for a substring to disappear from the visible tree.",
     "settle_ms": "Post-input pause before checking. If omitted, supported readers can check an expected transition after 32ms.",
@@ -167,6 +171,7 @@ STEP_HINTS = {
     "xy": "Native device coordinates. Point takes x,y; swipe takes x,y,x2,y2. Use when or fresh screenshot.",
     "max_scrolls": "Stop early at until or when the viewport stops changing.",
     "direction": "Content direction, down reveals lower content.",
+    "container": "Exact resource ID of one enabled scrollable view. Restricts swipe geometry.",
     "offset": "Unicode code point offset.",
 }
 
@@ -178,6 +183,11 @@ def parse_step(raw):
 
 
 def schema_for(name):
+    return deepcopy(_schema(name))
+
+
+@lru_cache(maxsize=64)
+def _schema(name):
     spec = CATALOG[name]
     model = spec.model.model_json_schema()
     model.pop("title", None)
@@ -192,10 +202,10 @@ def schema_for(name):
         model["required"] = {"fill": ["value"], "point": ["xy"], "swipe": ["xy"]}.get(
             name, []
         )
-        if name in ("fill", "tap", "long_press", "read"):
+        if name in ("clear", "fill", "tap", "long_press", "read"):
             model["oneOf"] = [{"required": [k]} for k in ("ref", "resource", "text")]
         if name in ("assert", "wait"):
-            model["anyOf"] = [{"required": [k]} for k in ("until", "gone")]
+            model["anyOf"] = [{"required": [k]} for k in ("until", "until_any", "gone")]
             if name == "wait":
                 model["anyOf"].append(
                     {

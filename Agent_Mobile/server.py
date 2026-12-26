@@ -21,7 +21,7 @@ from .vision import window, ocr
 def doctor(backend):
     return {
         "mode": backend.mode,
-        "version": "0.5.0",
+        "version": "0.7.0",
         "mcp": version("mcp"),
         "bridge_built": JAR.is_file(),
         "adb_found": bool(getattr(backend, "exe", None)),

@@ -91,7 +91,7 @@ def create_agent(agent):
         request_id: str | None = None,
         device: str | None = None,
     ):
-        """Open app or continue view. First input with app needs when. Step: {"op":"tap","text":"新建","until":"编辑"}.
+        """Open app, attach @foreground or continue view. First input with app needs when. until_any waits for exact alternatives. Guard next input with when. Scroll container is a resource ID.
         Target by text, resource or first-step ref. within selects the row. request_id deduplicates. Check input/candidates on failure.
         Extra ops run alone. collect needs when, check complete/gaps. Emulator start/stop need device only."""
         return output(
@@ -110,6 +110,9 @@ def create_agent(agent):
     async def Agent_Mobile_inspect(
         mode: Literal[
             "query",
+            "controls",
+            "changes",
+            "overview",
             "refresh",
             "status",
             "ocr",
@@ -129,7 +132,7 @@ def create_agent(agent):
         ref: int | None = None,
         device: str | None = None,
     ):
-        """Query cached view, refresh for a new view, status for last receipt. article reads ref. locate tries tree, authorized DOM then OCR. region is [left,top,right,bottom] in device pixels."""
+        """Cached query or controls. Refresh or changes consumes view. overview lists sessions. status returns receipt. article reads ref. locate tries tree, DOM then OCR. region is LTRB pixels."""
         return output(
             await asyncio.to_thread(
                 agent.inspect,
@@ -150,12 +153,14 @@ def create_agent(agent):
     @mcp.tool(structured_output=False)
     async def Agent_Mobile_find(
         query: str = "",
-        kind: Literal["action", "app", "device", "doctor"] = "action",
+        kind: Literal[
+            "action", "app", "device", "doctor", "discover", "profile"
+        ] = "action",
         limit: int = 3,
         schema: bool = False,
         device: str | None = None,
     ):
-        """Find operations in Chinese or English, device, application aliases/packages or local capabilities."""
+        """Find actions, apps or doctor. device lists configured keys. discover lists ADB metadata only. profile probes one authorized Android target."""
         return output(
             await asyncio.to_thread(
                 agent.find,

@@ -1,4 +1,4 @@
-"""Per-device serialization, explicit fleet routing and limited LDPlayer lifecycle."""
+"""Per-device serialization, explicit fleet routing and limited emulator lifecycle."""
 
 import re
 import subprocess
@@ -6,13 +6,20 @@ import time
 from pathlib import Path
 
 from .agent import Agent, stop
-from .device import Adb, FLAGS, emulator, focused_package
-from .common import Halt
+from .device import Adb, FLAGS, focused_package
+from .common import DeviceChanged, Halt, Lost
+from .targets import endpoint
+from .mumu import MuMu
 from .lease import Lease
 from .exchange import Access
 
 
 class LD:
+    vendor = "ldplayer"
+
+    def matches_owner(self):
+        return bool(self.owned and self.state()[5:7] == self.owned)
+
     def __init__(self, console, index, title, serial):
         if (
             serial != "emulator-" + str(5554 + index * 2)
@@ -71,7 +78,7 @@ class LD:
         if (
             self.owned
             or state[4:7] != ["0", "-1", "-1"]
-            or self.serial in backend.devices()
+            or self.serial in backend.listing()
         ):
             return stop("ALREADY_RUNNING", "status")
         deadline = time.monotonic() + 70
@@ -112,7 +119,7 @@ class LD:
     def stop(self, backend):
         if not self.owned:
             return stop("NOT_OWNED", "status")
-        if self.state()[5:7] != self.owned:
+        if not self.matches_owner():
             return stop("INSTANCE_CHANGED", "status")
         self.command("quit", "--index", str(self.index))
         deadline = time.monotonic() + 30
@@ -128,7 +135,8 @@ class LD:
 
 
 class Fleet:
-    def __init__(self, agents, managed=None):
+    def __init__(self, agents, managed=None, *, require_key=False):
+        self.multi = require_key or len(agents) > 1
         self.agents = agents
         self.managed = managed or {}
 
@@ -143,7 +151,7 @@ class Fleet:
             if key and key != ident:
                 return None, None
             key = ident
-        if not key and len(self.agents) == 1:
+        if not key and not self.multi:
             key = next(iter(self.agents))
         return (key, view) if key in self.agents else (None, None)
 
@@ -159,6 +167,9 @@ class Fleet:
         if "view" in kwargs:
             kwargs["view"] = view
         with agent.e.lock:
+            if method == "run" and time.monotonic() >= agent.backend.expires:
+                agent.e.shutdown()
+                return stop("EXPIRED", "restart", device=key)
             if method == "run" and kwargs.get("steps") in (
                 [{"op": "start_emulator"}],
                 [{"op": "stop_emulator"}],
@@ -191,7 +202,7 @@ class Fleet:
                     }
             result = getattr(agent, method)(**kwargs)
             data = result[0] if isinstance(result, tuple) else result
-            if len(self.agents) > 1:
+            if self.multi:
                 data["device"] = key
                 if data.get("view"):
                     data["view"] = key + ":" + data["view"]
@@ -207,37 +218,165 @@ class Fleet:
         return self._call("run", device, kwargs)
 
     def inspect(self, device=None, **kwargs):
+        if kwargs.get("mode") == "overview":
+            if device or kwargs.get("view"):
+                return stop("BAD_ARGUMENTS", "status")
+            items = []
+            for key, agent in self.agents.items():
+                if not agent.e.lock.acquire(blocking=False):
+                    items.append({"device": key, "busy": True})
+                    continue
+                try:
+                    row = {"device": key, "connected": bool(agent.e.link)}
+                    if time.monotonic() >= agent.backend.expires:
+                        row.update(expired=True, connected=False)
+                    elif agent.e.link:
+                        row["app"] = agent.e.link.package
+                        if agent._valid(agent.e.frame):
+                            row["view"] = (
+                                key + ":" if self.multi else ""
+                            ) + agent.e.frame
+                        else:
+                            row["next"] = "refresh"
+                    items.append(row)
+                finally:
+                    agent.e.lock.release()
+            return {"items": items, "cached": True}
         return self._call("inspect", device, kwargs)
 
-    def find(self, device=None, **kwargs):
-        if not device and len(self.agents) > 1:
-            if kwargs.get("kind") == "device":
-                return {
-                    "items": [
-                        {
-                            "device": key,
-                            "serial": agent.backend.pin,
-                            "managed": key in self.managed,
-                        }
-                        for key, agent in self.agents.items()
-                    ]
-                }
-            if kwargs.get("kind", "action") == "action":
-                result = next(iter(self.agents.values())).find(**kwargs)
-                self._annotate(result)
-                return result
-        result = self._call("find", device, kwargs)
-        if kwargs.get("kind", "action") == "action":
-            self._annotate(result)
+    def _list(self, kind, device):
+        if device and device not in self.agents:
+            return stop("SELECT_DEVICE", "find", devices=list(self.agents))
+        first = next(iter(self.agents.values())).backend
+        if not isinstance(first, Adb):
+            if kind == "discover":
+                return {"items": [], "mode": "demo"}
+            if not self.multi or device:
+                return self._call("find", device, {"kind": "device"})
+            return {
+                "items": [
+                    {"device": key, "mode": "demo", "managed": False}
+                    for key in self.agents
+                ]
+            }
+        try:
+            records = first.listing()
+        except Halt:
+            return stop("ADB_UNAVAILABLE", "doctor")
+        if kind == "discover":
+            names = {
+                a.backend.pin: key for key, a in self.agents.items() if a.backend.pin
+            }
+            return {
+                "items": [
+                    dict(
+                        serial=r.serial,
+                        connection=r.connection,
+                        state=r.state,
+                        model=r.model,
+                        ready=r.ready,
+                        device=names.get(r.serial),
+                    )
+                    for r in records.values()
+                ]
+            }
+        items = []
+        for key, agent in self.agents.items():
+            if device and device != key:
+                continue
+            d = agent.backend
+            for serial in [d.pin] if d.pin else [s for s in records if d.accepts(s)]:
+                r = records.get(serial)
+                state = d.availability(r)
+                items.append(
+                    dict(
+                        device=key,
+                        serial=serial,
+                        managed=key in self.managed,
+                        binding=d.kind,
+                        connection=r.connection if r else None,
+                        state=state,
+                        model=r.model if r else None,
+                        connected=bool(agent.e.link),
+                    )
+                )
+        result = {"items": items}
+        if device or not self.multi:
+            agent = self.agents[device] if device else next(iter(self.agents.values()))
+            result.update(
+                mode=agent.backend.mode,
+                serials=[r["serial"] for r in items if r["state"] == "ready"],
+                connected=bool(agent.e.link),
+                cleanup_pending=agent.e.cleanup,
+            )
         return result
 
-    def _annotate(self, result):
-        scopes = [agent.access for agent in self.agents.values()]
+    def _profile(self, device):
+        key, _ = self._route(device, None)
+        if key is None:
+            return stop("SELECT_DEVICE", "find", devices=list(self.agents))
+        agent = self.agents[key]
+        d = agent.backend
+        if not isinstance(d, Adb):
+            return {"device": key, "mode": "demo", "bridge": "in_process"}
+        with agent.e.lock:
+            if time.monotonic() >= d.expires:
+                return stop("EXPIRED", "restart", device=key)
+            try:
+                devices = d.devices()
+                if len(devices) != 1:
+                    return stop("SELECT_DEVICE", "find", devices=list(devices))
+                serial, tid = next(iter(devices.items()))
+                if agent.e.link and (agent.e.link.serial, agent.e.link.tid) != (
+                    serial,
+                    tid,
+                ):
+                    return stop("DEVICE_CHANGED", "disconnect", device=key)
+                info = d.profile(serial, tid).public()
+                manager = self.managed.get(key)
+                if manager and manager.owned:
+                    if not manager.matches_owner():
+                        return stop("DEVICE_CHANGED", "find", device=key)
+                    info.update(
+                        virtualization="emulator",
+                        virtualization_evidence=manager.vendor,
+                    )
+                return {"device": key, "serial": serial, **info}
+            except DeviceChanged:
+                return stop("DEVICE_CHANGED", "find")
+            except Lost:
+                return stop("ADB_UNAVAILABLE", "find")
+            except Halt:
+                return stop("PROFILE_UNAVAILABLE", "find")
+
+    def find(self, device=None, **kwargs):
+        kind = kwargs.get("kind", "action")
+        if kind in ("device", "discover"):
+            return self._list(kind, device)
+        if kind == "profile":
+            return self._profile(device)
+        if not device and self.multi and kind == "action":
+            result = next(iter(self.agents.values())).find(**kwargs)
+            self._annotate(result)
+            return result
+        result = self._call("find", device, kwargs)
+        if kind == "action":
+            self._annotate(result, device)
+        return result
+
+    def _annotate(self, result, device=None):
+        agents = (
+            [self.agents[device]]
+            if device in self.agents
+            else list(self.agents.values())
+        )
+        managers = [k for k in self.managed if not device or device == k]
+        scopes = [agent.access for agent in agents]
         for item in result.get("items", []):
             op = item.get("op")
             if op in ("start_emulator", "stop_emulator"):
-                item["devices"] = list(self.managed)
-                item["enabled"] = bool(self.managed)
+                item["devices"] = managers
+                item["enabled"] = bool(managers)
             elif op in ("copy", "paste"):
                 item["enabled"] = any(s.clip_apps for s in scopes)
             elif op in ("push_file", "pull_file"):
@@ -245,25 +384,82 @@ class Fleet:
             elif op == "handoff":
                 item["enabled"] = any(s.routes for s in scopes)
             elif op == "dom":
-                item["enabled"] = any(a.dom_apps for a in self.agents.values())
+                item["enabled"] = any(a.dom_apps for a in agents)
+
+
+def _bindings(backend, args):
+    auto = getattr(args, "auto", False)
+    if (args.target or auto) and (
+        args.demo or args.phone or args.emulator or (auto and args.target)
+    ):
+        raise Halt("Use either --target, --auto or a single mode.")
+    if auto and (
+        args.ld_instance or getattr(args, "mumu_instance", []) or args.exchange_dir
+    ):
+        raise Halt("Lifecycle and file exchange require stable explicit target names.")
+    bindings = {}
+    seen = set()
+    names = set()
+    if auto:
+        for serial, record in backend.listing().items():
+            if not record.ready:
+                continue
+            try:
+                binding = endpoint("adb:" + serial)
+            except Halt:
+                continue
+            bindings[f"d{len(bindings) + 1}"] = (binding, record.tid)
+        if not bindings:
+            raise Halt("No ready ADB transport in the startup snapshot.")
+    for item in args.target:
+        key, _, spec = item.partition("=")
+        binding = endpoint(spec)
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", key)
+            or key.lower() in names
+            or binding.serial in seen
+        ):
+            raise Halt("Use unique NAME=ENDPOINT targets.")
+        names.add(key.lower())
+        seen.add(binding.serial)
+        bindings[key] = (binding, None)
+    scopes = {}
+    for item in getattr(args, "target_app", []):
+        key, _, package = item.partition("=")
+        if auto or key not in bindings or package not in args.allow_app:
+            raise Halt(
+                "Use --target-app NAME=PACKAGE for a named target and an allowed app."
+            )
+        scopes.setdefault(key, set()).add(package)
+    grants = {}
+    for item in getattr(args, "target_minutes", []):
+        key, _, value = item.partition("=")
+        if (
+            auto
+            or key not in bindings
+            or key in grants
+            or bindings[key][0].kind == "emulator"
+            or not re.fullmatch("[1-9][0-9]{0,3}", value)
+            or int(value) > 1440
+        ):
+            raise Halt(
+                "Specify --target-minutes NAME=1..1440 for an explicit USB, Wi-Fi or generic ADB target."
+            )
+        grants[key] = int(value)
+    return {
+        key: Adb(
+            binding=binding,
+            minutes=grants.get(key, getattr(args, "minutes", 15)),
+            packages=scopes.get(key, args.allow_app),
+            adb=getattr(backend, "exe", None),
+            expected_tid=tid,
+        )
+        for key, (binding, tid) in bindings.items()
+    } or {"default": backend}
 
 
 def configured(backend, args, aliases):
-    if args.target and (args.demo or args.phone or args.emulator):
-        raise Halt("Use either --target or a single mode.")
-    devices = {}
-    for item in args.target:
-        key, _, serial = item.partition("=")
-        if (
-            not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", key)
-            or not emulator(serial)
-            or key in devices
-            or any(d.pin == serial for d in devices.values())
-        ):
-            raise Halt("Use unique NAME=SERIAL targets.")
-        devices[key] = Adb(pin=serial, packages=args.allow_app)
-    if not devices:
-        devices["default"] = backend
+    devices = _bindings(backend, args)
     allowed = set(args.allow_app)
     if not set(args.clipboard_app + args.exchange_app + args.dom_app) <= allowed:
         raise Halt("Every optional capability requires an explicit --allow-app.")
@@ -281,20 +477,35 @@ def configured(backend, args, aliases):
     if directory and (not directory.is_dir() or directory.parent == directory):
         raise Halt("Choose a dedicated exchange directory.")
     managers = {}
-    for item in args.ld_instance:
-        key, _, data = item.partition("=")
-        idx, _, title = data.partition(":")
-        if (
-            not args.ldconsole
-            or key not in devices
-            or key in managers
-            or not idx.isdigit()
-        ):
-            raise Halt("Specify --ldconsole and --ld-instance NAME=INDEX:TITLE.")
-        console = Path(args.ldconsole).resolve(strict=True)
-        if console.name.lower() != "ldconsole.exe" or not console.is_file():
-            raise Halt("Expected LDPlayer ldconsole.exe")
-        managers[key] = LD(console, int(idx), title, devices[key].pin)
+    for entries, executable, filename, manager in (
+        (args.ld_instance, getattr(args, "ldconsole", None), "ldconsole.exe", LD),
+        (
+            getattr(args, "mumu_instance", []),
+            getattr(args, "mumu_manager", None),
+            "MuMuManager.exe",
+            MuMu,
+        ),
+    ):
+        indices = set()
+        for item in entries:
+            key, _, data = item.partition("=")
+            idx, _, title = data.partition(":")
+            if (
+                not executable
+                or key not in devices
+                or key in managers
+                or getattr(devices[key], "kind", None) != "emulator"
+                or not re.fullmatch("[0-9]{1,3}", idx)
+                or int(idx) in indices
+            ):
+                raise Halt(
+                    f"Specify {filename} and a unique emulator NAME=INDEX:TITLE."
+                )
+            console = Path(executable).resolve(strict=True)
+            if console.name.lower() != filename.lower() or not console.is_file():
+                raise Halt(f"Expected {filename}")
+            indices.add(int(idx))
+            managers[key] = manager(console, int(idx), title, devices[key].pin)
     agents = {}
     for key, d in devices.items():
         folder = directory
@@ -302,11 +513,17 @@ def configured(backend, args, aliases):
             folder = folder / key
             if not folder.is_dir() or folder.resolve() != folder:
                 raise Halt("Create a separate exchange subdirectory per target.")
+        scope = getattr(d, "packages", None) or allowed
         access = Access(
-            frozenset(routes),
-            frozenset(args.clipboard_app),
-            frozenset(args.exchange_app),
+            frozenset(
+                (src, dst) for src, dst in routes if src in scope and dst in scope
+            ),
+            frozenset(scope.intersection(args.clipboard_app)),
+            frozenset(scope.intersection(args.exchange_app)),
             folder,
         )
-        agents[key] = Agent(d, aliases, args.dom_app, access)
-    return Fleet(agents, managers)
+        local_aliases = {
+            name: pkg for name, pkg in aliases.items() if not scope or pkg in scope
+        }
+        agents[key] = Agent(d, local_aliases, scope.intersection(args.dom_app), access)
+    return Fleet(agents, managers, require_key=getattr(args, "auto", False))
